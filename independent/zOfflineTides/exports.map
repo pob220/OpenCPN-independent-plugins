@@ -1,0 +1,1 @@
+{ global: ocpn_native_query_v1; local: *; };

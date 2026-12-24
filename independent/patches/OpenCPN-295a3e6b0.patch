@@ -1,0 +1,1342 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 9611e5283..762ebb74c 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -254,6 +254,7 @@ set(OCPN_RELEASE "" CACHE STRING
+ option(OCPN_USE_NEWSERIAL "Use new serial communication implementation" ON)
+ option(OCPN_USE_CURL "Use Curl libraries" ON)
+ option(OCPN_USE_SVG "Use SVG graphics via wxSVG or wxBitmapBundle" ON)
++option(OCPN_USE_INDEPENDENT_PLUGINS "Enable experimental independent native plugins" OFF)
+ option(OCPN_USE_WEBVIEW "Use wxWidget's webview addon if available" ON)
+ option(OCPN_USE_LZMA "Use LZMA for chart compression" ON)
+ option(OCPN_CI_BUILD "Use CI build versioning rules" OFF)
+@@ -2514,6 +2515,12 @@ if (MSVC AND OCPN_USE_GL)
+   )
+ endif ()
+ 
++if (OCPN_USE_INDEPENDENT_PLUGINS)
++  target_sources(${PACKAGE_NAME} PRIVATE
++    independent/host/host.cpp independent/host/module.cpp)
++  target_include_directories(${PACKAGE_NAME} PRIVATE independent/host)
++endif ()
++
+ if (NOT SKIP_PLUGINS)
+   add_subdirectory(plugins)
+ endif ()
+diff --git a/cmake/in-files/config.h.in b/cmake/in-files/config.h.in
+index 993fcdb52..a2a40ccfd 100644
+--- a/cmake/in-files/config.h.in
++++ b/cmake/in-files/config.h.in
+@@ -5,6 +5,7 @@
+ 
+ #cmakedefine LINUX_CRASHRPT
+ #cmakedefine OCPN_USE_CRASHREPORT
++#cmakedefine OCPN_USE_INDEPENDENT_PLUGINS
+ #cmakedefine OCPN_HAVE_X11
+ 
+ // Garmin Host Mode support
+diff --git a/gui/include/gui/pluginmanager.h b/gui/include/gui/pluginmanager.h
+index ab4a8cc98..5d5a01afa 100644
+--- a/gui/include/gui/pluginmanager.h
++++ b/gui/include/gui/pluginmanager.h
+@@ -494,6 +494,7 @@ public:
+   void OnPluginUp(wxCommandEvent& event);
+   void OnPluginDown(wxCommandEvent& event);
+   void SetEnabled(bool enabled);
++  void RefreshEnabled(bool enabled);
+   bool GetSelected() { return m_bSelected; }
+   const PlugInData* GetPluginPtr() { return &m_plugin; };
+   void SetActionLabel(wxString& label);
+diff --git a/gui/src/pluginmanager.cpp b/gui/src/pluginmanager.cpp
+index 8ea59cb5b..3f3512001 100644
+--- a/gui/src/pluginmanager.cpp
++++ b/gui/src/pluginmanager.cpp
+@@ -88,6 +88,10 @@
+ 
+ #include "config.h"
+ #include "pluginmanager.h"
++#ifdef OCPN_USE_INDEPENDENT_PLUGINS
++#include "host.h"
++#include "module.h"
++#endif
+ 
+ #include "o_sound/o_sound.h"
+ #include "observable/configvar.h"
+@@ -1021,6 +1025,9 @@ wxDEFINE_EVENT(EVT_PLUGIN_LOADALL_FINALIZE, wxCommandEvent);
+ 
+ void PlugInManager::HandlePluginLoaderEvents() {
+   auto loader = PluginLoader::GetInstance();
++#ifdef OCPN_USE_INDEPENDENT_PLUGINS
++  loader->SetIndependentFactory(independent::Create);
++#endif
+ 
+   loader->SetOnActivateCb(
+       [&](const PlugInContainer* pic) { OnPluginActivate(pic); });
+@@ -2404,16 +2411,78 @@ void CatalogMgrPanel::OnPluginSettingsButton(wxCommandEvent& event) {
+ #endif
+ }
+ 
++#ifdef OCPN_USE_INDEPENDENT_PLUGINS
++static bool ImportIndependent(wxWindow* parent, const wxString& path) {
++  wxFileName source(path);
++  if (safe_mode::GetMode() || !independent::ValidName(source.GetFullName())) {
++    wxMessageBox(_("Independent plugins require normal mode and a valid module ID."),
++                 _("Import plugin"), wxOK | wxICON_ERROR, parent);
++    return false;
++  }
++  auto loader = PluginLoader::GetInstance();
++  for (auto* item : *loader->GetPlugInArray()) {
++    if (item->m_common_name.CmpNoCase(source.GetName()) != 0) continue;
++    if (!item->m_independent || item->m_enabled ||
++        item->m_plugin_filename != source.GetFullName()) {
++      wxMessageBox(_("Plugin name in use. Disable an independent plugin before replacing it."),
++                   _("Import plugin"), wxOK | wxICON_ERROR, parent);
++      return false;
++    }
++  }
++  wxFileName target(PluginLoader::IndependentDirectory(), source.GetFullName());
++  auto prompt = _("This native plugin will run with OpenCPN's privileges. "
++                  "Import only code you trust.\n\n") + path;
++  if (target.FileExists()) prompt += _("\n\nReplace the installed module?");
++  if (wxMessageBox(prompt, _("Import independent plugin"),
++                   wxYES_NO | wxNO_DEFAULT | wxICON_WARNING, parent) != wxYES)
++    return false;
++  wxString staging;
++  try {
++    if (!target.DirExists() && !target.Mkdir(wxS_DIR_DEFAULT, wxPATH_MKDIR_FULL))
++      throw std::runtime_error("Cannot create plugin directory");
++    staging = wxFileName::CreateTempFileName(target.GetFullPath() + ".stage");
++    if (staging.empty()) throw std::runtime_error("Cannot stage plugin");
++    if (!wxCopyFile(path, staging, true)) throw std::runtime_error("Copy failed");
++    {
++      independent::Module check(staging, source.GetName());
++    }
++    if (!wxRenameFile(staging, target.GetFullPath(), true))
++      throw std::runtime_error("Cannot install module");
++  } catch (const std::exception& error) {
++    if (!staging.empty()) wxRemoveFile(staging);
++    wxMessageBox(wxString::FromUTF8(error.what()), _("Import plugin"),
++                 wxOK | wxICON_ERROR, parent);
++    return false;
++  }
++  pConfig->Write("/PlugIns/" + source.GetFullName() + "/bEnabled", false);
++  return true;
++}
++#endif
++
+ void CatalogMgrPanel::OnTarballButton(wxCommandEvent& event) {
+   // Present a file selector dialog to get the file name..
+   wxString path;
++  wxString title = _("Select tarball file");
++  wxString filter = "tar files (*.tar.gz)|*.tar.gz|All Files (*.*)|*.*";
++#ifdef OCPN_USE_INDEPENDENT_PLUGINS
++  title = _("Select plugin file");
++  filter = "Plugin files (*.tar.gz, *.ocpnmod)|*.tar.gz;*.ocpnmod|" + filter;
++#endif
+   int response = g_Platform->DoFileSelectorDialog(
+-      this, &path, _("Select tarball file"), GetImportInitDir(), "",
+-      "tar files (*.tar.gz)|*.tar.gz|All Files (*.*)|*.*");
++      this, &path, title, GetImportInitDir(), "", filter);
+ 
+   if (response != wxID_OK) {
+     return;
+   }
++#ifdef OCPN_USE_INDEPENDENT_PLUGINS
++  if (path.EndsWith(".ocpnmod")) {
++    if (ImportIndependent(this, path)) {
++      LoadAllPlugIns(false, true);
++      m_PluginListPanel->ReloadPluginPanels();
++    }
++    return;
++  }
++#endif
+   auto handler = PluginHandler::GetInstance();
+   PluginMetadata metadata;
+   bool ok = handler->ExtractMetadata(path.ToStdString(), metadata);
+@@ -2531,7 +2600,7 @@ std::vector<const PlugInData*> GetInstalled() {
+   auto loader = PluginLoader::GetInstance();
+   for (size_t i = 0; i < loader->GetPlugInArray()->GetCount(); i++) {
+     auto const item = loader->GetPlugInArray()->Item(i);
+-    if (item->m_managed_metadata.name.empty()) {
++    if (!item->m_independent && item->m_managed_metadata.name.empty()) {
+       const auto name = item->m_common_name.ToStdString();
+       item->m_managed_metadata = PluginLoader::MetadataByName(name);
+     }
+@@ -3198,6 +3267,7 @@ void PluginPanel::SetSelected(bool selected) {
+ 
+     // Orphan plugins can usually be uninstalled, at best effort.
+     if (m_plugin.m_managed_metadata.is_orphan) unInstallPossible = true;
++    if (m_plugin.m_independent) unInstallPossible = true;
+ 
+     m_pButtonUninstall->Show(unInstallPossible);
+ 
+@@ -3306,7 +3376,11 @@ void PluginPanel::SetSelected(bool selected) {
+     SetBackgroundColour(GetDialogColor(DLG_UNSELECTED_BACKGROUND));
+   }
+ 
+-  SetEnabled(m_plugin.m_enabled);
++  // Selecting a row must never reload a module using the panel's stale copy.
++  if (m_plugin.m_independent)
++    RefreshEnabled(m_plugin.m_enabled);
++  else
++    SetEnabled(m_plugin.m_enabled);
+ 
+ #ifdef __ANDROID__
+   // Android (wxQT) sizers have troubles...
+@@ -3370,6 +3444,31 @@ void PluginPanel::OnPluginEnableToggle(wxCommandEvent& event) {
+ }
+ 
+ void PluginPanel::OnPluginUninstall(wxCommandEvent& event) {
++#ifdef OCPN_USE_INDEPENDENT_PLUGINS
++  if (m_plugin.m_independent) {
++    if (wxMessageBox(_("Remove independent plugin ") + m_plugin.m_common_name + "?",
++                     _("Uninstall"), wxYES_NO | wxNO_DEFAULT, this) != wxYES)
++      return;
++    auto loader = PluginLoader::GetInstance();
++    const auto& items = *loader->GetPlugInArray();
++    for (size_t i = 0; i < items.size(); ++i) {
++      auto* item = items[i];
++      if (!item->m_independent || item->m_plugin_file != m_plugin.m_plugin_file)
++        continue;
++      SetEnabled(false);
++      if (!wxRemoveFile(item->m_plugin_file)) {
++        wxMessageBox(_("Cannot remove module file."), _("Uninstall"),
++                     wxOK | wxICON_ERROR, this);
++        return;
++      }
++      pConfig->DeleteGroup("/PlugIns/" + item->m_plugin_filename);
++      loader->UnLoadPlugIn(i);
++      loader->evt_pluglist_change.Notify();
++      break;
++    }
++    return;
++  }
++#endif
+   m_action = ActionVerb::UNINSTALL_MANAGED_VERSION;
+ 
+   //  Chain up to the utility event handler
+@@ -3399,7 +3498,21 @@ void PluginPanel::SetEnabled(bool enabled) {
+   if (m_is_safe_panel) return;
+   PluginLoader::GetInstance()->SetEnabled(m_plugin.m_common_name, enabled);
+   PluginLoader::GetInstance()->UpdatePlugIns();
+-  if (enabled) NotifySetupOptionsPlugin(&m_plugin);
++  RefreshEnabled(enabled);
++}
++
++void PluginPanel::RefreshEnabled(bool enabled) {
++  const PlugInData* current = &m_plugin;
++  if (m_plugin.m_independent) {
++    for (const auto* item : *PluginLoader::GetInstance()->GetPlugInArray()) {
++      if (item->m_plugin_file == m_plugin.m_plugin_file) {
++        current = item;
++        enabled = item->m_enabled;
++        break;
++      }
++    }
++  }
++  if (enabled && !m_plugin.m_independent) NotifySetupOptionsPlugin(&m_plugin);
+   if (!enabled && !m_bSelected) {
+     SetWindowFontStyle(m_pName, wxFONTSTYLE_ITALIC);
+     SetWindowFontStyle(m_pVersion, wxFONTSTYLE_ITALIC);
+@@ -3427,7 +3540,7 @@ void PluginPanel::SetEnabled(bool enabled) {
+ #endif
+ 
+   if (m_bSelected) {
+-    wxString description = m_plugin.m_long_description;
++    wxString description = current->m_long_description;
+     if (description.IsEmpty())
+       description = wxString(m_plugin.m_managed_metadata.description.c_str());
+ 
+@@ -3439,7 +3552,7 @@ void PluginPanel::SetEnabled(bool enabled) {
+       m_info_btn->Show();
+     }
+   } else {
+-    wxString description = m_plugin.m_short_description;
++    wxString description = current->m_short_description;
+     if (description.IsEmpty())
+       description = wxString(m_plugin.m_managed_metadata.summary.c_str());
+     PanelHardBreakWrapper wrapper(this, description,
+diff --git a/model/include/model/plugin_loader.h b/model/include/model/plugin_loader.h
+index 8be1ae1d9..1e624644f 100644
+--- a/model/include/model/plugin_loader.h
++++ b/model/include/model/plugin_loader.h
+@@ -78,6 +78,7 @@ public:
+   wxString m_short_description;
+   wxString m_long_description;
+   int m_api_version;
++  bool m_independent = false;
+   int m_version_major;
+   int m_version_minor;
+   PluginStatus m_status;
+@@ -210,6 +211,16 @@ public:
+    */
+   bool LoadAllPlugIns(bool enabled_plugins, bool keep_orphans = false);
+ 
++#ifdef OCPN_USE_INDEPENDENT_PLUGINS
++  // The GUI supplies a host-owned proxy. Discovery never enters guest code.
++  using IndependentFactory =
++      std::function<opencpn_plugin*(void*, const wxString&)>;
++  static wxString IndependentDirectory();
++  void SetIndependentFactory(IndependentFactory factory) {
++    m_independent_factory = std::move(factory);
++  }
++#endif
++
+   const wxBitmap* GetPluginDefaultIcon();
+   void SetPluginDefaultIcon(const wxBitmap* bitmap);
+ 
+@@ -296,6 +307,11 @@ private:
+   bool LoadPluginCandidate(const wxString& file_name, bool load_enabled);
+   std::unique_ptr<AbstractBlacklist> m_blacklist;
+   ArrayOfPlugIns plugin_array;
++#ifdef OCPN_USE_INDEPENDENT_PLUGINS
++  IndependentFactory m_independent_factory;
++  void DiscoverIndependent();
++  bool ActivateIndependent(PlugInContainer* pic);
++#endif
+   wxString m_last_error_string;
+   wxString m_plugin_location;
+ 
+diff --git a/model/src/plugin_loader.cpp b/model/src/plugin_loader.cpp
+index aac9a4f8f..bee7c07cf 100644
+--- a/model/src/plugin_loader.cpp
++++ b/model/src/plugin_loader.cpp
+@@ -475,6 +475,75 @@ void PluginLoader::SortPlugins(int (*cmp_func)(PlugInContainer**,
+   plugin_array.Sort(ComparePlugins);
+ }
+ 
++#ifdef OCPN_USE_INDEPENDENT_PLUGINS
++wxString PluginLoader::IndependentDirectory() {
++  wxFileName directory(g_BasePlatform->GetPrivateDataDir(), "");
++  directory.AppendDir("independent");
++  return directory.GetPath();
++}
++
++bool PluginLoader::ActivateIndependent(PlugInContainer* pic) {
++  const auto stamp = "independent-" + pic->m_common_name.ToStdString();
++  CreateLoadStamp(stamp);
++  pic->m_cap_flag = pic->m_pplugin->Init();
++  ClearLoadStamp(stamp);
++  pic->m_enabled = pic->m_init_state = pic->m_cap_flag != 0;
++  pic->m_short_description = pic->m_pplugin->GetShortDescription();
++  pic->m_long_description = pic->m_pplugin->GetLongDescription();
++  if (pic->m_enabled) {
++    pic->m_bitmap = *pic->m_pplugin->GetPlugInBitmap();
++    m_on_activate_cb(pic);
++  }
++  return pic->m_enabled;
++}
++
++void PluginLoader::DiscoverIndependent() {
++  if (!m_independent_factory || safe_mode::GetMode()) return;
++  wxFileName directory(IndependentDirectory(), "");
++  if (!directory.DirExists()) return;
++  wxDir dir(directory.GetPath());
++  wxString filename;
++  if (!dir.IsOpened() || !dir.GetFirst(&filename, "*.ocpnmod", wxDIR_FILES))
++    return;
++  do {
++    wxFileName file(directory.GetPath(), filename);
++    if (std::any_of(plugin_array.begin(), plugin_array.end(),
++                    [&](const PlugInContainer* item) {
++                      return item->m_common_name.CmpNoCase(file.GetName()) == 0;
++                    }))
++      continue;
++    auto proxy = m_independent_factory(this, file.GetFullPath());
++    if (!proxy) continue;
++    auto pic = new PlugInContainer;
++    pic->m_independent = true;
++    pic->m_plugin_file = file.GetFullPath();
++    pic->m_plugin_filename = filename;
++    pic->m_common_name = proxy->GetCommonName();
++    pic->m_api_version =
++        100 * proxy->GetAPIVersionMajor() + proxy->GetAPIVersionMinor();
++    pic->m_status = PluginStatus::Unmanaged;
++    pic->m_pplugin = proxy;
++    pic->m_destroy_fn = [](opencpn_plugin* plugin) { delete plugin; };
++    pic->m_bitmap = *proxy->GetPlugInBitmap();
++    pic->m_short_description = proxy->GetShortDescription();
++    pic->m_long_description = proxy->GetLongDescription();
++    plugin_array.Add(pic);
++    obs::ConfigVar<bool> enabled("/PlugIns/" + filename.ToStdString(),
++                                  "bEnabled", TheBaseConfig());
++    if (enabled.Get(false)) {
++      if (HasLoadStamp("independent-" + pic->m_common_name.ToStdString())) {
++        pic->m_short_description = pic->m_long_description =
++            _("Previous load failed. Enable to retry.");
++        enabled.Set(false);
++      } else if (!ActivateIndependent(pic)) {
++        enabled.Set(false);
++      }
++    }
++    evt_load_plugin.Notify(pic);
++  } while (dir.GetNext(&filename));
++}
++#endif
++
+ bool PluginLoader::LoadAllPlugIns(bool load_enabled, bool keep_orphans) {
+   using namespace std;
+ 
+@@ -489,6 +558,9 @@ bool PluginLoader::LoadAllPlugIns(bool load_enabled, bool keep_orphans) {
+     if (LoadPlugInDirectory(wxdir, load_enabled)) any_dir_loaded = true;
+   }
+ 
++#ifdef OCPN_USE_INDEPENDENT_PLUGINS
++  DiscoverIndependent();
++#endif
+   // Read the default ocpn-plugins.xml, and update/merge the plugin array
+   // This only needs to happen when the entire universe (enabled and disabled)
+   // of plugins are loaded for management.
+@@ -813,6 +885,20 @@ bool PluginLoader::UpdatePlugIns() {
+   bool bret = false;
+ 
+   for (const auto& pic : plugin_array) {
++#ifdef OCPN_USE_INDEPENDENT_PLUGINS
++    if (pic->m_independent) {
++      // The proxy stays in core. DeInit drains workers and unloads the module.
++      if (pic->m_enabled && !pic->m_init_state) {
++        ActivateIndependent(pic);
++        bret = true;
++      } else if (!pic->m_enabled && pic->m_init_state) {
++        DeactivatePlugIn(pic);
++        pic->m_cap_flag = 0;
++        bret = true;
++      }
++      continue;
++    }
++#endif
+     // Try to confirm that the m_pplugin member points to a valid plugin
+     // image...
+     if (pic->m_pplugin) {
+@@ -986,6 +1072,7 @@ PluginMetadata PluginLoader::LatestMetadataByName(const std::string& name) {
+ /** Update PlugInContainer using data from PluginMetadata and manifest. */
+ void PluginLoader::UpdatePlugin(PlugInContainer* plugin,
+                                 const PluginMetadata& md) {
++  if (plugin->m_independent) return;
+   auto found = std::find(SYSTEM_PLUGINS.begin(), SYSTEM_PLUGINS.end(),
+                          plugin->m_common_name.Lower());
+   bool is_system = found != SYSTEM_PLUGINS.end();
+@@ -1039,6 +1126,7 @@ void PluginLoader::UpdateManagedPlugins(bool keep_orphans) {
+ 
+   //  Update from the catalog metadata
+   for (auto& plugin : loaded_plugins) {
++    if (plugin->m_independent) continue;
+     auto md =
+         PluginLoader::LatestMetadataByName(plugin->m_common_name.ToStdString());
+     if (!md.name.empty()) {
+diff --git a/include/ocpn_independent.h b/include/ocpn_independent.h
+new file mode 100644
+index 000000000..b1c83c05f
+--- /dev/null
++++ b/include/ocpn_independent.h
+@@ -0,0 +1,92 @@
++/* Experimental OpenCPN native plugin ABI. C and C++ callers, default packing. */
++#ifndef OCPN_INDEPENDENT_H
++#define OCPN_INDEPENDENT_H
++
++#include <stdint.h>
++
++#ifdef _WIN32
++#define OCPN_CALL __cdecl
++#define OCPN_EXPORT __declspec(dllexport)
++#else
++#define OCPN_CALL
++#define OCPN_EXPORT __attribute__((visibility("default")))
++#endif
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define OCPN_NATIVE_ABI 1u
++#define OCPN_NATIVE_QUERY "ocpn_native_query_v1"
++#define OCPN_SERIES_V1 1u
++#define OCPN_POSITION_V1 2u
++#define OCPN_OK 0
++#define OCPN_FAILED 1
++#define OCPN_CANCELLED 2
++
++/* The host owns the form, cancellation state and output. All pointers are
++ * borrowed until the enclosing call returns. Strings are NUL-terminated UTF-8.
++ * No exceptions, allocation transfers, retained callbacks or detached work. */
++typedef struct {
++  uint32_t size;
++  uint32_t chart_datum;
++  const char* data_path;
++  double latitude_deg;
++  double longitude_deg;
++  int64_t start_utc; /* Unix seconds */
++} OcpnSeriesRequest;
++
++typedef struct {
++  uint32_t size;
++  void* context;
++  int32_t (OCPN_CALL *cancelled)(void*);
++  void (OCPN_CALL *describe)(void*, const char* source, const char* datum,
++                             const char* quality);
++  void (OCPN_CALL *sample)(void*, int64_t utc, double metres);
++  void (OCPN_CALL *event)(void*, int64_t utc, double metres, const char* label);
++  void (OCPN_CALL *error)(void*, const char* message);
++} OcpnSeriesSink;
++
++typedef struct {
++  uint32_t size;
++  uint32_t abi;
++  uint32_t required_service;
++  const char* id; /* ASCII module basename, unique within this profile */
++  const char* description;
++  /* One synchronous worker call at a time. The host discards partial output
++   * on failure/cancellation and joins the worker before unloading. */
++  int32_t (OCPN_CALL *run)(const OcpnSeriesRequest*, const OcpnSeriesSink*);
++} OcpnNativePlugin;
++
++/* Optional revision 1 tail. A descriptor can still end at OcpnNativePlugin.
++ * Each service ID is one bit. Hosts must reject unknown required services.
++ * Paths and the host table remain borrowed through deactivate. No calls into
++ * the guest after deactivate. A failed activate cleans up its own work.
++ * One activation per loaded instance. Stateless series modules can omit this. */
++typedef struct {
++  uint32_t size;
++  uint32_t services;
++  const char* data_directory;      /* per-ID writable directory */
++  const char* resource_directory;  /* optional per-ID resources */
++} OcpnNativeHost;
++
++/* Position service: a selected WGS84 point in decimal degrees. Host supplies
++ * an output buffer for a short NUL-terminated UTF-8 result. This UI-thread
++ * operation must be bounded, without I/O, blocking or retained pointers. */
++typedef struct {
++  OcpnNativePlugin base; /* base.size covers this whole structure */
++  const char* version;
++  int32_t (OCPN_CALL *activate)(const OcpnNativeHost*, void** instance);
++  void (OCPN_CALL *deactivate)(void* instance);
++  int32_t (OCPN_CALL *position)(void* instance, double latitude_deg,
++      double longitude_deg, char* output, uint32_t capacity);
++} OcpnNativePluginEx;
++
++/* Query returns immutable module-owned storage until unload, or NULL for
++ * unsupported host ABI. Check size before reading appended fields. */
++typedef const OcpnNativePlugin* (OCPN_CALL *OcpnNativeQuery)(uint32_t host_abi);
++
++#ifdef __cplusplus
++}
++#endif
++#endif
+diff --git a/independent/host/host.cpp b/independent/host/host.cpp
+new file mode 100644
+index 000000000..834f64b0c
+--- /dev/null
++++ b/independent/host/host.cpp
+@@ -0,0 +1,582 @@
++#include <wx/wx.h>
++#include <wx/dcbuffer.h>
++#include <wx/dir.h>
++#include <wx/choicdlg.h>
++#include <wx/fileconf.h>
++#include <wx/filename.h>
++
++#include <algorithm>
++#include <cmath>
++#include <future>
++#include <memory>
++
++#include "ocpn_plugin.h"
++#include "host.h"
++#include "module.h"
++
++namespace independent {
++#ifdef OCPN_STANDALONE_ADAPTER
++static wxString Directory() {
++  auto configured =
++      GetOCPNConfigObject()->Read("/Independent/PreviewDirectory", "");
++  if (!configured.empty() && wxFileName(configured, "").IsAbsolute())
++    return configured;
++  auto location = GetpPrivateApplicationDataLocation();
++  if (!location || location->empty()) return {};
++  wxFileName root(*location, "");
++  root.AppendDir("independent-preview");
++  return root.GetPath();
++}
++#endif
++
++bool ValidName(const wxString& filename) {
++  auto id = wxFileName(filename).GetName();
++  return filename == id + ".ocpnmod" && !id.empty() && id.size() <= 64 &&
++         id.find_first_not_of(
++             "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
++             "-") == wxString::npos;
++}
++
++namespace {
++struct Position {
++  double lat = 0, lon = 0;
++  bool known = false;
++};
++
++wxString Utc(int64_t seconds) {
++  return wxDateTime(static_cast<time_t>(seconds))
++      .Format("%Y-%m-%d %H:%M", wxDateTime::UTC);
++}
++
++class ServiceDialog final : public wxDialog {
++public:
++  ServiceDialog(const wxString& name, const Module& module,
++                const Position& cursor, const Position& vessel)
++      : wxDialog(GetOCPNCanvasWindow(), wxID_ANY, name, wxDefaultPosition,
++                 wxDefaultSize, wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER),
++        module(module),
++        cursor(cursor),
++        vessel(vessel),
++        key("/Independent/" + name + "/"),
++        timer(this) {
++    auto* layout = new wxBoxSizer(wxVERTICAL);
++    auto* form = new wxFlexGridSizer(2, 6, 8);
++    form->AddGrowableCol(1);
++    auto* config = GetOCPNConfigObject();
++    auto field = [&](const wxString& label, const wxString& value) {
++      form->Add(new wxStaticText(this, wxID_ANY, label), 0,
++                wxALIGN_CENTER_VERTICAL);
++      auto* entry = new wxTextCtrl(this, wxID_ANY, value);
++      form->Add(entry, 1, wxEXPAND);
++      return entry;
++    };
++    bool series = module.Service() == OCPN_SERIES_V1;
++    if (series) file = field(_("Tide data"), config->Read(key + "Path", ""));
++    auto* browse = new wxButton(this, wxID_ANY,
++                                series ? _("Open .xtdt…") : _("Use waypoint"));
++    auto* use_cursor = new wxButton(this, wxID_ANY, _("Use chart cursor"));
++    form->Add(browse);
++    form->Add(use_cursor);
++    latitude = field(_("Latitude (°)"), config->Read(key + "Latitude", ""));
++    longitude = field(_("Longitude (°)"), config->Read(key + "Longitude", ""));
++    auto* use_vessel = new wxButton(this, wxID_ANY, _("Last vessel fix"));
++    form->Add(use_vessel);
++    auto* select = new wxButton(
++        this, wxID_ANY, series ? _("Waypoint or mark…") : _("Calculate"));
++    form->Add(select);
++    use_cursor->Bind(wxEVT_BUTTON,
++                     [this](wxCommandEvent&) { Use(this->cursor); });
++    use_vessel->Bind(wxEVT_BUTTON,
++                     [this](wxCommandEvent&) { Use(this->vessel); });
++    (series ? select : browse)->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
++      PickMark();
++    });
++    if (series) {
++      start = field(_("Start (UTC)"), Utc(wxDateTime::Now().GetTicks()));
++      auto* now = new wxButton(this, wxID_ANY, _("Now"));
++      now->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
++        start->SetValue(Utc(wxDateTime::Now().GetTicks()));
++      });
++      form->Add(now);
++      local = new wxCheckBox(this, wxID_ANY, _("Show results in local time"));
++      local->SetValue(config->ReadBool(key + "Local", false));
++      local->Bind(wxEVT_CHECKBOX, [this](wxCommandEvent&) {
++        GetOCPNConfigObject()->Write(key + "Local", local->GetValue());
++        ShowEvents();
++        plot->Refresh();
++      });
++      form->Add(local, 0, wxALIGN_CENTER_VERTICAL);
++      chart = new wxCheckBox(this, wxID_ANY, _("Chart Datum"));
++      chart->SetValue(config->ReadBool(key + "ChartDatum", true));
++      calculate = new wxButton(this, wxID_ANY, _("Predict 48 hours"));
++      form->Add(chart, 0, wxALIGN_CENTER_VERTICAL);
++      form->Add(calculate);
++    }
++    layout->Add(form, 0, wxEXPAND | wxALL, 12);
++    if (!series) {
++      status = new wxStaticText(this, wxID_ANY, module.Description(),
++                                wxDefaultPosition, FromDIP(wxSize(410, 65)),
++                                wxST_NO_AUTORESIZE);
++      layout->Add(status, 0, wxEXPAND | wxALL, 12);
++      select->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
++        double lat, lon;
++        if (!Coordinates(lat, lon)) {
++          status->SetLabel(_("Enter a valid WGS84 position."));
++          return;
++        }
++        try {
++          status->SetLabel(this->module.Description() + "\n" +
++                           this->module.PositionText(lat, lon));
++          SavePosition();
++        } catch (const std::exception& e) {
++          status->SetLabel(wxString::FromUTF8(e.what()));
++        }
++      });
++      for (auto* input : {latitude, longitude})
++        input->Bind(wxEVT_TEXT, [this](wxCommandEvent&) {
++          status->SetLabel(this->module.Description());
++        });
++      Bind(wxEVT_CLOSE_WINDOW, [this](wxCloseEvent&) { Hide(); });
++      SetSizerAndFit(layout);
++      CentreOnParent();
++      return;
++    }
++    status = new wxStaticText(this, wxID_ANY, _("Select data and a position."),
++                              wxDefaultPosition, FromDIP(wxSize(450, 76)),
++                              wxST_NO_AUTORESIZE);
++    layout->Add(status, 0, wxEXPAND | wxLEFT | wxRIGHT, 12);
++    plot = new wxPanel(this, wxID_ANY, wxDefaultPosition,
++                       FromDIP(wxSize(450, 155)));
++    plot->SetBackgroundStyle(wxBG_STYLE_PAINT);
++    plot->Bind(wxEVT_PAINT, &ServiceDialog::Paint, this);
++    layout->Add(plot, 1, wxEXPAND | wxALL, 10);
++    events = new wxTextCtrl(this, wxID_ANY, "", wxDefaultPosition,
++                            FromDIP(wxSize(450, 110)),
++                            wxTE_MULTILINE | wxTE_READONLY);
++    layout->Add(events, 0, wxEXPAND | wxALL, 10);
++    SetSizerAndFit(layout);
++    CentreOnParent();
++    browse->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
++      wxFileDialog picker(this, _("Choose tide data"), "", "",
++                          "OfflineTides (*.xtdt)|*.xtdt",
++                          wxFD_OPEN | wxFD_FILE_MUST_EXIST);
++      if (picker.ShowModal() == wxID_OK) file->SetValue(picker.GetPath());
++    });
++    calculate->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { Predict(); });
++    Bind(wxEVT_TIMER, &ServiceDialog::Poll, this);
++    Bind(wxEVT_CLOSE_WINDOW, [this](wxCloseEvent&) {
++      cancelled = true;
++      Hide();
++    });
++    for (auto* input : {file, latitude, longitude, start})
++      input->Bind(wxEVT_TEXT, [this](wxCommandEvent&) { Clear(); });
++    chart->Bind(wxEVT_CHECKBOX, [this](wxCommandEvent&) { Clear(); });
++  }
++
++  ~ServiceDialog() override {
++    timer.Stop();
++    cancelled = true;
++    if (job.valid()) job.wait();
++  }
++
++private:
++  bool Coordinates(double& lat, double& lon) const {
++    return latitude->GetValue().ToDouble(&lat) &&
++           longitude->GetValue().ToDouble(&lon) && std::isfinite(lat) &&
++           std::isfinite(lon) && std::abs(lat) <= 90 && std::abs(lon) <= 180;
++  }
++
++  void SavePosition() {
++    auto* config = GetOCPNConfigObject();
++    config->Write(key + "Latitude", latitude->GetValue());
++    config->Write(key + "Longitude", longitude->GetValue());
++  }
++
++  void Use(Position source) {
++    if (!source.known || !std::isfinite(source.lat) ||
++        !std::isfinite(source.lon) || std::abs(source.lat) > 90 ||
++        std::abs(source.lon) > 180) {
++      wxMessageBox(_("No valid position available."), GetTitle(), wxOK, this);
++      return;
++    }
++    latitude->SetValue(wxString::Format("%.7f", source.lat));
++    longitude->SetValue(wxString::Format("%.7f", source.lon));
++  }
++
++  void PickMark() {
++    wxArrayString labels;
++    std::vector<wxString> ids;
++    for (const auto& id : GetWaypointGUIDArray()) {
++      auto mark = GetWaypoint_Plugin(id);
++      if (!mark) continue;
++      labels.Add(mark->m_MarkName +
++                 wxString::Format("   %.5f, %.5f", mark->m_lat, mark->m_lon));
++      ids.push_back(id);
++    }
++    if (ids.empty()) {
++      wxMessageBox(_("No waypoints or marks found."), GetTitle(), wxOK, this);
++      return;
++    }
++    wxSingleChoiceDialog picker(this, _("Choose a waypoint or mark"),
++                                GetTitle(), labels);
++    if (picker.ShowModal() != wxID_OK || picker.GetSelection() < 0) return;
++    auto mark = GetWaypoint_Plugin(ids.at(picker.GetSelection()));
++    if (mark)
++      Use({mark->m_lat, mark->m_lon, true});
++    else
++      Use({});
++  }
++
++  wxString DisplayTime(int64_t seconds) const {
++    if (!local->GetValue()) return Utc(seconds) + " UTC";
++    return wxDateTime(static_cast<time_t>(seconds)).Format("%Y-%m-%d %H:%M %z");
++  }
++
++  void ShowEvents() {
++    wxString rows;
++    for (const auto& event : result.events)
++      rows += DisplayTime(event.utc) + "    " +
++              wxString::FromUTF8(event.label) +
++              wxString::Format("    %.3f m\n", event.metres);
++    events->SetValue(rows);
++  }
++
++  void Clear() {
++    cancelled = true;
++    result = {};
++    status->SetLabel("");
++    events->Clear();
++    plot->Refresh();
++  }
++
++  void Predict() {
++    if (job.valid()) {
++      cancelled = true;
++      return;
++    }
++    Clear();
++    double lat, lon;
++    wxDateTime date;
++    wxString value = start->GetValue() + " +0000";
++    wxString::const_iterator end;
++    if (!Coordinates(lat, lon) ||
++        !date.ParseFormat(value, "%Y-%m-%d %H:%M %z", &end) ||
++        end != value.end() || !date.IsValid() ||
++        date.GetTicks() == (time_t)-1 || !wxFileExists(file->GetValue())) {
++      status->SetLabel(_(
++          "Check file, decimal coordinates and UTC time (YYYY-MM-DD HH:MM)."));
++      return;
++    }
++    auto* config = GetOCPNConfigObject();
++    config->Write(key + "Path", file->GetValue());
++    SavePosition();
++    config->Write(key + "ChartDatum", chart->GetValue());
++    auto path = file->GetValue().ToStdString(wxConvUTF8);
++    OcpnSeriesRequest request{sizeof(OcpnSeriesRequest),
++                              chart->GetValue(),
++                              nullptr,
++                              lat,
++                              lon,
++                              date.GetTicks()};
++    cancelled = false;
++    try {
++      started = std::chrono::steady_clock::now();
++      job = std::async(std::launch::async, [this, path, request]() mutable {
++        request.data_path = path.c_str();
++        return module.Run(request, cancelled);
++      });
++      calculate->SetLabel(_("Cancel"));
++      status->SetLabel(_("Calculating…"));
++      timer.Start(40);
++    } catch (const std::exception& error) {
++      status->SetLabel(wxString::FromUTF8(error.what()));
++    }
++  }
++
++  void Poll(wxTimerEvent&) {
++    if (!job.valid() ||
++        job.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
++      return;
++    timer.Stop();
++    calculate->SetLabel(_("Predict 48 hours"));
++    try {
++      auto completed = job.get();
++      if (cancelled) {
++        status->SetLabel(_("Cancelled"));
++        return;
++      }
++      result = std::move(completed);
++      const auto elapsed =
++          std::chrono::duration_cast<std::chrono::milliseconds>(
++              std::chrono::steady_clock::now() - started)
++              .count();
++      wxLogMessage(
++          "Independent Host: series ready, %d samples, %d events, %lld ms",
++          static_cast<int>(result.samples.size()),
++          static_cast<int>(result.events.size()),
++          static_cast<long long>(elapsed));
++      status->SetLabel("m " + wxString::FromUTF8(result.datum) + "\n" +
++                       wxString::FromUTF8(result.quality) + "\n" +
++                       wxString::FromUTF8(result.source));
++      status->Wrap(status->GetClientSize().x);
++      ShowEvents();
++      plot->Refresh();
++    } catch (const std::exception& error) {
++      status->SetLabel(wxString::FromUTF8(error.what()));
++      status->Wrap(status->GetClientSize().x);
++    }
++  }
++
++  void Paint(wxPaintEvent&) {
++    wxAutoBufferedPaintDC dc(plot);
++    dc.SetBackground(wxBrush(plot->GetBackgroundColour()));
++    dc.Clear();
++    auto& points = result.samples;
++    if (points.empty()) return;
++    auto bounds = std::minmax_element(
++        points.begin(), points.end(),
++        [](const Point& a, const Point& b) { return a.metres < b.metres; });
++    const double low = bounds.first->metres;
++    const double high = bounds.second->metres;
++    auto size = plot->GetClientSize();
++    int left = dc.GetTextExtent("-000.00 m").x;
++    int bottom = size.y - dc.GetCharHeight() - 4;
++    if (bottom < 20 || size.x <= left) return;
++    dc.SetTextForeground(plot->GetForegroundColour());
++    dc.DrawText(wxString::Format("%.2f m", high), 0, 0);
++    dc.DrawText(wxString::Format("%.2f m", low), 0,
++                bottom - dc.GetCharHeight());
++    dc.DrawText(DisplayTime(points.front().utc), left, bottom);
++    auto end = DisplayTime(points.back().utc);
++    dc.DrawText(end, size.x - dc.GetTextExtent(end).x, bottom);
++    dc.SetPen(wxPen(wxColour(35, 145, 193), FromDIP(2)));
++    wxPoint previous;
++    for (const auto& point : points) {
++      double fraction = double(point.utc - points.front().utc) /
++                        double(points.back().utc - points.front().utc);
++      double height = high == low ? 0.5 : (high - point.metres) / (high - low);
++      wxPoint current(left + fraction * (size.x - left - 1),
++                      4 + height * (bottom - 8));
++      if (&point != &points.front()) dc.DrawLine(previous, current);
++      previous = current;
++    }
++  }
++
++  const Module& module;
++  const Position& cursor;
++  const Position& vessel;
++  wxString key;
++  wxTimer timer;
++  wxTextCtrl *file, *latitude, *longitude, *start, *events;
++  wxStaticText* status;
++  wxPanel* plot;
++  wxButton* calculate;
++  wxCheckBox *chart, *local;
++  std::atomic<bool> cancelled{false};
++  std::chrono::steady_clock::time_point started;
++  std::future<Series> job;
++  Series result;
++};
++
++struct Action {
++  wxString name;
++  Module module;
++  std::unique_ptr<ServiceDialog> dialog;
++  int id = -1;
++  explicit Action(const wxString& path) : module(path) {}
++};
++
++class Host final : public opencpn_plugin_118 {
++public:
++  Host(void* manager, const wxString& path)
++      : opencpn_plugin_118(manager), path(path), icon(32, 32), locator(32, 32) {
++    wxMemoryDC dc(icon);
++    dc.SetBackground(wxBrush(wxColour(15, 78, 111)));
++    dc.Clear();
++    dc.SetPen(wxPen(*wxWHITE, 2));
++    for (int y : {12, 20}) dc.DrawSpline(2, y, 9, y - 8, 17, y);
++    for (int y : {12, 20}) dc.DrawSpline(16, y, 23, y + 8, 30, y);
++    dc.SelectObject(locator);
++    dc.SetBackground(wxBrush(wxColour(24, 106, 89)));
++    dc.Clear();
++    dc.SetBrush(*wxTRANSPARENT_BRUSH);
++    dc.DrawCircle(16, 16, 10);
++    dc.DrawLine(16, 1, 16, 31);
++    dc.DrawLine(1, 16, 31, 16);
++  }
++
++  int GetAPIVersionMajor() override { return 1; }
++  int GetAPIVersionMinor() override { return 18; }
++  int GetPlugInVersionMajor() override { return 0; }
++  int GetPlugInVersionMinor() override { return 1; }
++  wxString GetCommonName() override {
++    return path.empty() ? wxString("Independent Host")
++                        : wxFileName(path).GetName();
++  }
++  wxString GetShortDescription() override { return description; }
++  wxString GetLongDescription() override { return description; }
++  wxBitmap* GetPlugInBitmap() override {
++    return !path.empty() && !actions.empty() &&
++                   actions.front()->module.Service() == OCPN_POSITION_V1
++               ? &locator
++               : &icon;
++  }
++  int GetToolbarToolCount() override {
++    return static_cast<int>(actions.size());
++  }
++
++  int Init() override {
++    if (!path.empty()) {
++      Add(path);
++    }
++#ifdef OCPN_STANDALONE_ADAPTER
++    else {
++      wxArrayString files;
++      const auto directory = Directory();
++      if (!directory.empty() && wxDirExists(directory))
++        wxDir::GetAllFiles(directory, &files, "*.ocpnmod", wxDIR_FILES);
++      files.Sort();
++      candidates.Clear();
++      wxArrayString names;
++      for (const auto& file : files) {
++        wxFileName candidate(file);
++        auto name = candidate.GetName();
++        if (!ValidName(candidate.GetFullName()) ||
++            names.Index(name, false) != wxNOT_FOUND)
++          continue;
++        names.Add(name);
++        candidates.Add(file);
++        auto key = "/Independent/" + name + "/Enabled";
++        auto* config = GetOCPNConfigObject();
++        if (config->ReadBool(key, false) && !Add(file))
++          config->Write(key, false);
++      }
++      if (actions.empty())
++        wxLogMessage("Independent Host: no usable modules in %s", directory);
++    }
++#endif
++    if (path.empty())
++      return WANTS_PREFERENCES | WANTS_TOOLBAR_CALLBACK |
++             INSTALLS_TOOLBAR_TOOL | WANTS_CURSOR_LATLON | WANTS_NMEA_EVENTS;
++    if (actions.empty()) return 0;
++    return WANTS_TOOLBAR_CALLBACK | INSTALLS_TOOLBAR_TOOL |
++           WANTS_CURSOR_LATLON | WANTS_NMEA_EVENTS;
++  }
++
++#ifdef OCPN_STANDALONE_ADAPTER
++  void ShowPreferencesDialog(wxWindow* parent) override {
++    if (candidates.empty()) {
++      wxMessageBox(
++          _("Place trusted .ocpnmod files here and reload the adapter:\n") +
++              Directory(),
++          GetCommonName(), wxOK, parent);
++      return;
++    }
++    wxArrayString names;
++    wxArrayInt selected;
++    for (const auto& file : candidates) {
++      auto name = wxFileName(file).GetName();
++      if (Find(name) != actions.end()) selected.Add(names.size());
++      names.Add(name);
++    }
++    wxMultiChoiceDialog dlg(parent,
++                            _("Enable trusted modules from ") + Directory(),
++                            GetCommonName(), names);
++    dlg.SetSelections(selected);
++    if (dlg.ShowModal() != wxID_OK) return;
++    selected = dlg.GetSelections();
++    for (size_t i = 0; i < names.size(); ++i) {
++      auto item = Find(names[i]);
++      if (selected.Index(i) == wxNOT_FOUND) {
++        if (item != actions.end()) {
++          RemovePlugInTool((*item)->id);
++          actions.erase(item);
++        }
++      } else if (item == actions.end() && !Add(candidates[i])) {
++        wxMessageBox(description, names[i], wxOK | wxICON_ERROR, parent);
++      }
++      GetOCPNConfigObject()->Write("/Independent/" + names[i] + "/Enabled",
++                                   Find(names[i]) != actions.end());
++    }
++  }
++
++  std::vector<std::unique_ptr<Action>>::iterator Find(const wxString& name) {
++    return std::find_if(
++        actions.begin(), actions.end(),
++        [&](const auto& action) { return action->name == name; });
++  }
++  wxArrayString candidates;
++#endif
++
++  bool DeInit() override {
++    for (auto& action : actions) RemovePlugInTool(action->id);
++    actions.clear();
++    return true;
++  }
++
++  void SetPositionFix(PlugIn_Position_Fix& fix) override {
++    vessel = {fix.Lat, fix.Lon, fix.FixTime > 0};
++  }
++
++  void SetCursorLatLon(double lat, double lon) override {
++    if (std::isfinite(lat) && std::isfinite(lon) && std::abs(lat) <= 90 &&
++        std::abs(lon) <= 180)
++      cursor = {lat, lon, true};
++  }
++
++  void OnToolbarToolCallback(int id) override {
++    for (auto& action : actions) {
++      if (action->id != id) continue;
++      if (!action->dialog)
++        action->dialog = std::make_unique<ServiceDialog>(
++            action->name, action->module, cursor, vessel);
++      action->dialog->Show();
++      action->dialog->Raise();
++    }
++  }
++
++private:
++  bool Add(const wxString& filename) {
++    try {
++      auto action = std::make_unique<Action>(filename);
++      action->module.Activate(filename);
++      action->name = wxFileName(filename).GetName();
++      auto* bitmap =
++          action->module.Service() == OCPN_POSITION_V1 ? &locator : &icon;
++      action->id = InsertPlugInTool("", bitmap, bitmap, wxITEM_NORMAL,
++                                    action->name, "", nullptr, -1, 0, this);
++      if (action->id < 0)
++        throw std::runtime_error("Cannot create toolbar action");
++      if (!path.empty()) description = action->module.Description();
++      wxLogMessage("Independent Host: activated %s with %s", filename,
++                   wxVERSION_STRING);
++      actions.push_back(std::move(action));
++      return true;
++    } catch (const std::exception& error) {
++      description = wxString::FromUTF8(error.what());
++      wxLogWarning("Independent Host: %s: %s", filename, description);
++      return false;
++    }
++  }
++
++  wxString path;
++  wxString description = _("Independent native plugin (experimental)");
++  wxBitmap icon, locator;
++  Position cursor, vessel;
++  std::vector<std::unique_ptr<Action>> actions;
++};
++}  // namespace
++
++opencpn_plugin* Create(void* manager, const wxString& path) {
++  if (!path.empty() && !ValidName(wxFileName(path).GetFullName()))
++    return nullptr;
++  return new Host(manager, path);
++}
++}  // namespace independent
++
++#ifdef OCPN_STANDALONE_ADAPTER
++extern "C" DECL_EXP opencpn_plugin* create_pi(void* manager) {
++  return independent::Create(manager, "");
++}
++extern "C" DECL_EXP void destroy_pi(opencpn_plugin* plugin) { delete plugin; }
++#endif
+diff --git a/independent/host/host.h b/independent/host/host.h
+new file mode 100644
+index 000000000..7b61aef9b
+--- /dev/null
++++ b/independent/host/host.h
+@@ -0,0 +1,10 @@
++#pragma once
++
++#include <wx/string.h>
++
++class opencpn_plugin;
++
++namespace independent {
++bool ValidName(const wxString& filename);
++opencpn_plugin* Create(void* manager, const wxString& path);
++}  // namespace independent
+diff --git a/independent/host/module.cpp b/independent/host/module.cpp
+new file mode 100644
+index 000000000..c7ed92240
+--- /dev/null
++++ b/independent/host/module.cpp
+@@ -0,0 +1,156 @@
++#include "module.h"
++
++#include <cmath>
++#include <cstring>
++#include <stdexcept>
++#include <wx/filename.h>
++
++namespace independent {
++Module::Module(const wxString& path, const wxString& expected_id) {
++  wxFileName file(path);
++  if (!file.IsAbsolute() ||
++      !library.Load(path, wxDL_NOW | wxDL_VERBATIM | wxDL_QUIET))
++    throw std::runtime_error(
++        "Cannot load native library. Check architecture and dependencies.");
++  if (!library.HasSymbol(OCPN_NATIVE_QUERY))
++    throw std::runtime_error("Missing independent plugin query export");
++  auto query =
++      reinterpret_cast<OcpnNativeQuery>(library.GetSymbol(OCPN_NATIVE_QUERY));
++  plugin = query(OCPN_NATIVE_ABI);
++  if (!plugin || plugin->size < sizeof(OcpnNativePlugin) ||
++      plugin->abi != OCPN_NATIVE_ABI || !plugin->description)
++    throw std::runtime_error("Incompatible independent plugin ABI");
++  const auto id = expected_id.empty() ? file.GetName() : expected_id;
++  if (!plugin->id || id != wxString::FromUTF8(plugin->id))
++    throw std::runtime_error("Module filename must match plugin ID");
++  if (plugin->size >= sizeof(OcpnNativePluginEx)) {
++    extended = reinterpret_cast<const OcpnNativePluginEx*>(plugin);
++    if (!extended->version || (!!extended->activate != !!extended->deactivate))
++      throw std::runtime_error("Invalid version or unpaired lifecycle");
++  }
++  if (Service() == OCPN_SERIES_V1 && plugin->run) return;
++  if (Service() == OCPN_POSITION_V1 && extended && extended->position) return;
++  throw std::runtime_error("Unsupported or incomplete host service");
++}
++
++void Module::Activate(const wxString& path) {
++  if (active) throw std::logic_error("Already active");
++  if (extended && extended->activate) {
++    wxFileName folder(path);
++    folder.SetFullName("");
++    folder.AppendDir("data");
++    folder.AppendDir(wxString::FromUTF8(plugin->id));
++    if (!folder.DirExists() &&
++        !folder.Mkdir(wxS_DIR_DEFAULT, wxPATH_MKDIR_FULL))
++      throw std::runtime_error("Cannot create module data directory");
++    data_dir = folder.GetPath().ToStdString(wxConvUTF8);
++    folder.RemoveLastDir();
++    folder.RemoveLastDir();
++    folder.AppendDir("resources");
++    folder.AppendDir(wxString::FromUTF8(plugin->id));
++    resources = folder.GetPath().ToStdString(wxConvUTF8);
++    host = {sizeof host, OCPN_SERIES_V1 | OCPN_POSITION_V1, data_dir.c_str(),
++            resources.c_str()};
++    if (extended->activate(&host, &state) != OCPN_OK)
++      throw std::runtime_error("Plugin initialization failed");
++  }
++  active = true;
++}
++
++Module::~Module() {
++  if (active && extended && extended->deactivate) extended->deactivate(state);
++}
++
++wxString Module::PositionText(double lat, double lon) const {
++  char buffer[512]{};
++  if (!active || Service() != OCPN_POSITION_V1 ||
++      extended->position(state, lat, lon, buffer, sizeof buffer) != OCPN_OK ||
++      !std::memchr(buffer, 0, sizeof buffer) || !*buffer)
++    throw std::runtime_error("Position calculation failed");
++  return wxString::FromUTF8(buffer);
++}
++
++wxString Module::Description() const {
++  auto result = wxString::FromUTF8(plugin->description);
++  if (extended) result += " (" + wxString::FromUTF8(extended->version) + ")";
++  return result;
++}
++
++namespace {
++struct Collector {
++  const std::atomic<bool>& cancel;
++  Series series;
++  bool invalid = false;
++
++  static int32_t OCPN_CALL Cancelled(void* ctx) {
++    return static_cast<Collector*>(ctx)->cancel.load();
++  }
++  static void OCPN_CALL Describe(void* ctx, const char* source,
++                                 const char* datum,
++                                 const char* quality) noexcept {
++    auto& self = *static_cast<Collector*>(ctx);
++    try {
++      if (!source || !datum || !quality) {
++        self.invalid = true;
++        return;
++      }
++      self.series.source = source;
++      self.series.datum = datum;
++      self.series.quality = quality;
++    } catch (...) {
++      self.invalid = true;
++    }
++  }
++  void Append(std::vector<Point>& points, int64_t utc, double metres,
++              const char* label) noexcept {
++    if (!label || points.size() >= 4096 || !std::isfinite(metres) ||
++        (!points.empty() && utc <= points.back().utc)) {
++      invalid = true;
++      return;
++    }
++    try {
++      points.push_back({utc, metres, label});
++    } catch (...) {
++      invalid = true;
++    }
++  }
++  static void OCPN_CALL Sample(void* ctx, int64_t utc, double metres) {
++    auto& self = *static_cast<Collector*>(ctx);
++    self.Append(self.series.samples, utc, metres, "");
++  }
++  static void OCPN_CALL Event(void* ctx, int64_t utc, double metres,
++                              const char* label) {
++    auto& self = *static_cast<Collector*>(ctx);
++    self.Append(self.series.events, utc, metres, label);
++  }
++  static void OCPN_CALL Error(void* ctx, const char* message) noexcept {
++    auto& self = *static_cast<Collector*>(ctx);
++    try {
++      self.series.error = message ? message : "Unknown error";
++    } catch (...) {
++      self.invalid = true;
++    }
++  }
++};
++}  // namespace
++
++Series Module::Run(const OcpnSeriesRequest& request,
++                   const std::atomic<bool>& cancel) const {
++  if (Service() != OCPN_SERIES_V1 || (extended && !active))
++    throw std::runtime_error("Series service unavailable");
++  Collector output{cancel, {}};
++  OcpnSeriesSink sink{sizeof(OcpnSeriesSink), &output,
++                      Collector::Cancelled,   Collector::Describe,
++                      Collector::Sample,      Collector::Event,
++                      Collector::Error};
++  auto status = plugin->run(&request, &sink);
++  auto& result = output.series;
++  if (cancel || status == OCPN_CANCELLED) throw std::runtime_error("Cancelled");
++  if (status != OCPN_OK || !result.error.empty())
++    throw std::runtime_error(result.error.empty() ? "Prediction failed"
++                                                  : result.error);
++  if (output.invalid || result.samples.size() < 2 || result.datum.empty())
++    throw std::runtime_error("Invalid series or missing vertical datum");
++  return std::move(result);
++}
++}  // namespace independent
+diff --git a/independent/host/module.h b/independent/host/module.h
+new file mode 100644
+index 000000000..5748f86d4
+--- /dev/null
++++ b/independent/host/module.h
+@@ -0,0 +1,46 @@
++#pragma once
++
++#include <atomic>
++#include <string>
++#include <vector>
++
++#include <wx/dynlib.h>
++#include <wx/string.h>
++
++#include "ocpn_independent.h"
++
++namespace independent {
++struct Point {
++  int64_t utc;
++  double metres;
++  std::string label;
++};
++
++struct Series {
++  std::string source, datum, quality, error;
++  std::vector<Point> samples, events;
++};
++
++class Module {
++public:
++  explicit Module(const wxString& path, const wxString& expected_id = {});
++  ~Module();
++  Module(const Module&) = delete;
++  Module& operator=(const Module&) = delete;
++  void Activate(const wxString& path);
++  uint32_t Service() const { return plugin->required_service; }
++  wxString PositionText(double lat, double lon) const;
++  Series Run(const OcpnSeriesRequest& request,
++             const std::atomic<bool>& cancel) const;
++  wxString Description() const;
++
++private:
++  wxDynamicLibrary library;
++  const OcpnNativePlugin* plugin;
++  const OcpnNativePluginEx* extended = nullptr;
++  std::string data_dir, resources;
++  OcpnNativeHost host{};
++  void* state = nullptr;
++  bool active = false;
++};
++}  // namespace independent

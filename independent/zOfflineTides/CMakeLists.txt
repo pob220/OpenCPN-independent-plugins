@@ -1,0 +1,46 @@
+cmake_minimum_required(VERSION 3.20)
+project(zOfflineTides LANGUAGES CXX)
+set(TIDES "${CMAKE_CURRENT_SOURCE_DIR}/../../plugins/xtidal_pi" CACHE PATH
+    "OfflineTides checkout with its environmental-grib-generator submodule")
+set(ENGINE "${TIDES}/third_party/environmental-grib-generator")
+if(WIN32)
+  find_package(jsoncpp CONFIG REQUIRED)
+  find_package(unofficial-sodium CONFIG REQUIRED)
+  find_package(zstd CONFIG REQUIRED)
+  set(deps JsonCpp::JsonCpp unofficial-sodium::sodium zstd::libzstd)
+else()
+  find_package(PkgConfig REQUIRED)
+  pkg_check_modules(DEPS REQUIRED IMPORTED_TARGET jsoncpp libsodium libzstd)
+  set(deps PkgConfig::DEPS)
+endif()
+add_library(prediction STATIC
+  ${TIDES}/src/xtidal_prediction.cpp ${TIDES}/src/time_zone_support.cpp
+  ${ENGINE}/src/geo.cpp ${ENGINE}/src/model.cpp ${ENGINE}/src/random_access.cpp
+  ${ENGINE}/src/tpxo.cpp ${ENGINE}/src/xtd.cpp ${ENGINE}/src/xtd_package.cpp)
+target_include_directories(prediction PUBLIC ${ENGINE}/include ${TIDES}/src ../../include)
+target_compile_features(prediction PUBLIC cxx_std_20)
+target_compile_definitions(prediction PRIVATE ENVIRONMENTAL_XTD_RUNTIME_ONLY=1)
+target_link_libraries(prediction PUBLIC ${deps})
+add_library(zOfflineTides MODULE plugin.cpp)
+target_link_libraries(zOfflineTides PRIVATE prediction)
+set_target_properties(prediction zOfflineTides PROPERTIES
+  POSITION_INDEPENDENT_CODE ON CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
+set_target_properties(zOfflineTides PROPERTIES PREFIX "" SUFFIX ".ocpnmod")
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  target_link_options(zOfflineTides PRIVATE -Wl,-z,defs
+    "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/exports.map")
+endif()
+
+include(CTest)
+if(BUILD_TESTING)
+  add_executable(tide_reference reference.cpp)
+  target_link_libraries(tide_reference PRIVATE prediction)
+  add_executable(make_fixture ${TIDES}/tests/make_fixture.cpp
+    ${ENGINE}/tests/xtd_test_support.cpp)
+  target_include_directories(make_fixture PRIVATE ${ENGINE}/tests)
+  target_link_libraries(make_fixture PRIVATE prediction)
+  add_test(NAME fixture COMMAND make_fixture synthetic.xtdt)
+  set_tests_properties(fixture PROPERTIES FIXTURES_SETUP tides)
+  add_test(NAME reference COMMAND tide_reference synthetic.xtdt)
+  set_tests_properties(reference PROPERTIES FIXTURES_REQUIRED tides)
+endif()

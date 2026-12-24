@@ -1,0 +1,42 @@
+diff --git a/gui/src/route_printout.cpp b/gui/src/route_printout.cpp
+index 26c03b206..71e61a073 100644
+--- a/gui/src/route_printout.cpp
++++ b/gui/src/route_printout.cpp
+@@ -254,7 +254,7 @@ RoutePrintout::RoutePrintout(Route* route, const RoutePrintDlg& dlg,
+         } else {
+           point_speed << toUsrSpeed(point->GetPlannedSpeed());
+         }
+-        point_speed << getUsrSpeedUnit().ToStdString();
++        point_speed << getUsrSpeedUnit().ToStdWstring();
+         m_table << point_speed.str();
+       } else {
+         m_table << "---";
+@@ -351,22 +351,22 @@ void RoutePrintout::DrawPage(wxDC* dc, int page) {
+
+   distance << std::fixed << std::setprecision(1)
+            << toUsrDistance(m_route->m_route_length)
+-           << getUsrDistanceUnit().ToStdString();
++           << getUsrDistanceUnit().ToStdWstring();
+
+   if (m_route->m_RouteNameString.Trim().Len() > 0) {
+-    title << m_route->m_RouteNameString.ToStdString();
++    title << m_route->m_RouteNameString.ToStdWstring();
+     title << " (" << distance.str() << ")";
+   } else {
+-    title << _("Total distance ") << distance.str();
++    title << wxGetTranslation("Total distance ").ToStdWstring() << distance.str();
+   }
+
+   if (m_route->m_RouteStartString.Trim().Len() > 0) {
+-    subtitle << _("From") << " " << m_route->m_RouteStartString;
++    subtitle << wxGetTranslation("From").ToStdWstring() << " " << m_route->m_RouteStartString;
+     if (m_route->m_RouteEndString.Trim().Len() > 0) {
+-      subtitle << " " << _("To") << " " << m_route->m_RouteEndString;
++      subtitle << " " << wxGetTranslation("To").ToStdWstring() << " " << m_route->m_RouteEndString;
+     }
+   } else if (m_route->m_RouteEndString.Trim().Len() > 0) {
+-    subtitle << _("Destination") << " " << m_route->m_RouteEndString;
++    subtitle << wxGetTranslation("Destination").ToStdWstring() << " " << m_route->m_RouteEndString;
+   }
+
+   int title_width, title_height;

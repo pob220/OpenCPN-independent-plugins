@@ -1,0 +1,8 @@
+execute_process(COMMAND "${REFERENCE}" "${FIXTURE}" RESULT_VARIABLE rc OUTPUT_VARIABLE expected)
+if(NOT rc EQUAL 0)
+  message(FATAL_ERROR "Direct prediction failed")
+endif()
+execute_process(COMMAND "${CHECK}" "${MODULE}" "${FIXTURE}" RESULT_VARIABLE rc OUTPUT_VARIABLE actual)
+if(NOT rc EQUAL 0 OR NOT actual STREQUAL expected)
+  message(FATAL_ERROR "Module test failed or output differs from direct predictions")
+endif()
