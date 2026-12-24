@@ -478,6 +478,7 @@ public:
   void OnPluginUp(wxCommandEvent& event);
   void OnPluginDown(wxCommandEvent& event);
   void SetEnabled(bool enabled);
+  void RefreshEnabled(bool enabled);
   bool GetSelected() { return m_bSelected; }
   const PlugInData* GetPluginPtr() { return &m_plugin; };
   void SetActionLabel(wxString& label);

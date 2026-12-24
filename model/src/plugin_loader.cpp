@@ -473,6 +473,75 @@ void PluginLoader::SortPlugins(int (*cmp_func)(PlugInContainer**,
   plugin_array.Sort(ComparePlugins);
 }
 
+#ifdef OCPN_USE_INDEPENDENT_PLUGINS
+wxString PluginLoader::IndependentDirectory() {
+  wxFileName directory(g_BasePlatform->GetPrivateDataDir(), "");
+  directory.AppendDir("independent");
+  return directory.GetPath();
+}
+
+bool PluginLoader::ActivateIndependent(PlugInContainer* pic) {
+  const auto stamp = "independent-" + pic->m_common_name.ToStdString();
+  CreateLoadStamp(stamp);
+  pic->m_cap_flag = pic->m_pplugin->Init();
+  ClearLoadStamp(stamp);
+  pic->m_enabled = pic->m_init_state = pic->m_cap_flag != 0;
+  pic->m_short_description = pic->m_pplugin->GetShortDescription();
+  pic->m_long_description = pic->m_pplugin->GetLongDescription();
+  if (pic->m_enabled) {
+    pic->m_bitmap = *pic->m_pplugin->GetPlugInBitmap();
+    m_on_activate_cb(pic);
+  }
+  return pic->m_enabled;
+}
+
+void PluginLoader::DiscoverIndependent() {
+  if (!m_independent_factory || safe_mode::get_mode()) return;
+  wxFileName directory(IndependentDirectory(), "");
+  if (!directory.DirExists()) return;
+  wxDir dir(directory.GetPath());
+  wxString filename;
+  if (!dir.IsOpened() || !dir.GetFirst(&filename, "*.ocpnmod", wxDIR_FILES))
+    return;
+  do {
+    wxFileName file(directory.GetPath(), filename);
+    if (std::any_of(plugin_array.begin(), plugin_array.end(),
+                    [&](const PlugInContainer* item) {
+                      return item->m_common_name.CmpNoCase(file.GetName()) == 0;
+                    }))
+      continue;
+    auto proxy = m_independent_factory(this, file.GetFullPath());
+    if (!proxy) continue;
+    auto pic = new PlugInContainer;
+    pic->m_independent = true;
+    pic->m_plugin_file = file.GetFullPath();
+    pic->m_plugin_filename = filename;
+    pic->m_common_name = proxy->GetCommonName();
+    pic->m_api_version =
+        100 * proxy->GetAPIVersionMajor() + proxy->GetAPIVersionMinor();
+    pic->m_status = PluginStatus::Unmanaged;
+    pic->m_pplugin = proxy;
+    pic->m_destroy_fn = [](opencpn_plugin* plugin) { delete plugin; };
+    pic->m_bitmap = *proxy->GetPlugInBitmap();
+    pic->m_short_description = proxy->GetShortDescription();
+    pic->m_long_description = proxy->GetLongDescription();
+    plugin_array.Add(pic);
+    ConfigVar<bool> enabled("/PlugIns/" + filename.ToStdString(),
+                                  "bEnabled", TheBaseConfig());
+    if (enabled.Get(false)) {
+      if (HasLoadStamp("independent-" + pic->m_common_name.ToStdString())) {
+        pic->m_short_description = pic->m_long_description =
+            _("Previous load failed. Enable to retry.");
+        enabled.Set(false);
+      } else if (!ActivateIndependent(pic)) {
+        enabled.Set(false);
+      }
+    }
+    evt_load_plugin.Notify(pic);
+  } while (dir.GetNext(&filename));
+}
+#endif
+
 bool PluginLoader::LoadAllPlugIns(bool load_enabled, bool keep_orphans) {
   using namespace std;
 
@@ -487,6 +556,9 @@ bool PluginLoader::LoadAllPlugIns(bool load_enabled, bool keep_orphans) {
     if (LoadPlugInDirectory(wxdir, load_enabled)) any_dir_loaded = true;
   }
 
+#ifdef OCPN_USE_INDEPENDENT_PLUGINS
+  DiscoverIndependent();
+#endif
   // Read the default ocpn-plugins.xml, and update/merge the plugin array
   // This only needs to happen when the entire universe (enabled and disabled)
   // of plugins are loaded for management.
@@ -811,6 +883,20 @@ bool PluginLoader::UpdatePlugIns() {
   bool bret = false;
 
   for (const auto& pic : plugin_array) {
+#ifdef OCPN_USE_INDEPENDENT_PLUGINS
+    if (pic->m_independent) {
+      // The proxy stays in core. DeInit drains workers and unloads the module.
+      if (pic->m_enabled && !pic->m_init_state) {
+        ActivateIndependent(pic);
+        bret = true;
+      } else if (!pic->m_enabled && pic->m_init_state) {
+        DeactivatePlugIn(pic);
+        pic->m_cap_flag = 0;
+        bret = true;
+      }
+      continue;
+    }
+#endif
     // Try to confirm that the m_pplugin member points to a valid plugin
     // image...
     if (pic->m_pplugin) {
@@ -982,6 +1068,7 @@ PluginMetadata PluginLoader::LatestMetadataByName(const std::string& name) {
 /** Update PlugInContainer using data from PluginMetadata and manifest. */
 void PluginLoader::UpdatePlugin(PlugInContainer* plugin,
                                 const PluginMetadata& md) {
+  if (plugin->m_independent) return;
   auto found = std::find(SYSTEM_PLUGINS.begin(), SYSTEM_PLUGINS.end(),
                          plugin->m_common_name.Lower());
   bool is_system = found != SYSTEM_PLUGINS.end();
@@ -1035,6 +1122,7 @@ void PluginLoader::UpdateManagedPlugins(bool keep_orphans) {
 
   //  Update from the catalog metadata
   for (auto& plugin : loaded_plugins) {
+    if (plugin->m_independent) continue;
     auto md =
         PluginLoader::LatestMetadataByName(plugin->m_common_name.ToStdString());
     if (!md.name.empty()) {

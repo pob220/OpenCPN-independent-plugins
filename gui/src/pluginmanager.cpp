@@ -90,6 +90,10 @@
 
 #include "config.h"
 #include "pluginmanager.h"
+#ifdef OCPN_USE_INDEPENDENT_PLUGINS
+#include "host.h"
+#include "module.h"
+#endif
 
 #include "o_sound/o_sound.h"
 
@@ -1019,6 +1023,9 @@ wxDEFINE_EVENT(EVT_PLUGIN_LOADALL_FINALIZE, wxCommandEvent);
 
 void PlugInManager::HandlePluginLoaderEvents() {
   auto loader = PluginLoader::GetInstance();
+#ifdef OCPN_USE_INDEPENDENT_PLUGINS
+  loader->SetIndependentFactory(independent::Create);
+#endif
 
   loader->SetOnActivateCb(
       [&](const PlugInContainer* pic) { OnPluginActivate(pic); });
@@ -2397,16 +2404,78 @@ void CatalogMgrPanel::OnPluginSettingsButton(wxCommandEvent& event) {
 #endif
 }
 
+#ifdef OCPN_USE_INDEPENDENT_PLUGINS
+static bool ImportIndependent(wxWindow* parent, const wxString& path) {
+  wxFileName source(path);
+  if (safe_mode::get_mode() || !independent::ValidName(source.GetFullName())) {
+    wxMessageBox(_("Independent plugins require normal mode and a valid module ID."),
+                 _("Import plugin"), wxOK | wxICON_ERROR, parent);
+    return false;
+  }
+  auto loader = PluginLoader::GetInstance();
+  for (auto* item : *loader->GetPlugInArray()) {
+    if (item->m_common_name.CmpNoCase(source.GetName()) != 0) continue;
+    if (!item->m_independent || item->m_enabled ||
+        item->m_plugin_filename != source.GetFullName()) {
+      wxMessageBox(_("Plugin name in use. Disable an independent plugin before replacing it."),
+                   _("Import plugin"), wxOK | wxICON_ERROR, parent);
+      return false;
+    }
+  }
+  wxFileName target(PluginLoader::IndependentDirectory(), source.GetFullName());
+  auto prompt = _("This native plugin will run with OpenCPN's privileges. "
+                  "Import only code you trust.\n\n") + path;
+  if (target.FileExists()) prompt += _("\n\nReplace the installed module?");
+  if (wxMessageBox(prompt, _("Import independent plugin"),
+                   wxYES_NO | wxNO_DEFAULT | wxICON_WARNING, parent) != wxYES)
+    return false;
+  wxString staging;
+  try {
+    if (!target.DirExists() && !target.Mkdir(wxS_DIR_DEFAULT, wxPATH_MKDIR_FULL))
+      throw std::runtime_error("Cannot create plugin directory");
+    staging = wxFileName::CreateTempFileName(target.GetFullPath() + ".stage");
+    if (staging.empty()) throw std::runtime_error("Cannot stage plugin");
+    if (!wxCopyFile(path, staging, true)) throw std::runtime_error("Copy failed");
+    {
+      independent::Module check(staging, source.GetName());
+    }
+    if (!wxRenameFile(staging, target.GetFullPath(), true))
+      throw std::runtime_error("Cannot install module");
+  } catch (const std::exception& error) {
+    if (!staging.empty()) wxRemoveFile(staging);
+    wxMessageBox(wxString::FromUTF8(error.what()), _("Import plugin"),
+                 wxOK | wxICON_ERROR, parent);
+    return false;
+  }
+  pConfig->Write("/PlugIns/" + source.GetFullName() + "/bEnabled", false);
+  return true;
+}
+#endif
+
 void CatalogMgrPanel::OnTarballButton(wxCommandEvent& event) {
   // Present a file selector dialog to get the file name..
   wxString path;
+  wxString title = _("Select tarball file");
+  wxString filter = "tar files (*.tar.gz)|*.tar.gz|All Files (*.*)|*.*";
+#ifdef OCPN_USE_INDEPENDENT_PLUGINS
+  title = _("Select plugin file");
+  filter = "Plugin files (*.tar.gz, *.ocpnmod)|*.tar.gz;*.ocpnmod|" + filter;
+#endif
   int response = g_Platform->DoFileSelectorDialog(
-      this, &path, _("Select tarball file"), GetImportInitDir(), "",
-      "tar files (*.tar.gz)|*.tar.gz|All Files (*.*)|*.*");
+      this, &path, title, GetImportInitDir(), "", filter);
 
   if (response != wxID_OK) {
     return;
   }
+#ifdef OCPN_USE_INDEPENDENT_PLUGINS
+  if (path.EndsWith(".ocpnmod")) {
+    if (ImportIndependent(this, path)) {
+      LoadAllPlugIns(false, true);
+      m_PluginListPanel->ReloadPluginPanels();
+    }
+    return;
+  }
+#endif
   auto handler = PluginHandler::GetInstance();
   PluginMetadata metadata;
   bool ok = handler->ExtractMetadata(path.ToStdString(), metadata);
@@ -2524,7 +2593,7 @@ std::vector<const PlugInData*> GetInstalled() {
   auto loader = PluginLoader::GetInstance();
   for (size_t i = 0; i < loader->GetPlugInArray()->GetCount(); i++) {
     auto const item = loader->GetPlugInArray()->Item(i);
-    if (item->m_managed_metadata.name.empty()) {
+    if (!item->m_independent && item->m_managed_metadata.name.empty()) {
       const auto name = item->m_common_name.ToStdString();
       item->m_managed_metadata = PluginLoader::MetadataByName(name);
     }
@@ -3192,6 +3261,7 @@ void PluginPanel::SetSelected(bool selected) {
 
     // Orphan plugins can usually be uninstalled, at best effort.
     if (m_plugin.m_managed_metadata.is_orphan) unInstallPossible = true;
+    if (m_plugin.m_independent) unInstallPossible = true;
 
     m_pButtonUninstall->Show(unInstallPossible);
 
@@ -3300,7 +3370,11 @@ void PluginPanel::SetSelected(bool selected) {
     SetBackgroundColour(GetDialogColor(DLG_UNSELECTED_BACKGROUND));
   }
 
-  SetEnabled(m_plugin.m_enabled);
+  // Selecting a row must never reload a module using the panel's stale copy.
+  if (m_plugin.m_independent)
+    RefreshEnabled(m_plugin.m_enabled);
+  else
+    SetEnabled(m_plugin.m_enabled);
 
 #ifdef __ANDROID__
   // Android (wxQT) sizers have troubles...
@@ -3364,6 +3438,31 @@ void PluginPanel::OnPluginEnableToggle(wxCommandEvent& event) {
 }
 
 void PluginPanel::OnPluginUninstall(wxCommandEvent& event) {
+#ifdef OCPN_USE_INDEPENDENT_PLUGINS
+  if (m_plugin.m_independent) {
+    if (wxMessageBox(_("Remove independent plugin ") + m_plugin.m_common_name + "?",
+                     _("Uninstall"), wxYES_NO | wxNO_DEFAULT, this) != wxYES)
+      return;
+    auto loader = PluginLoader::GetInstance();
+    const auto& items = *loader->GetPlugInArray();
+    for (size_t i = 0; i < items.size(); ++i) {
+      auto* item = items[i];
+      if (!item->m_independent || item->m_plugin_file != m_plugin.m_plugin_file)
+        continue;
+      SetEnabled(false);
+      if (!wxRemoveFile(item->m_plugin_file)) {
+        wxMessageBox(_("Cannot remove module file."), _("Uninstall"),
+                     wxOK | wxICON_ERROR, this);
+        return;
+      }
+      pConfig->DeleteGroup("/PlugIns/" + item->m_plugin_filename);
+      loader->UnLoadPlugIn(i);
+      loader->evt_pluglist_change.Notify();
+      break;
+    }
+    return;
+  }
+#endif
   m_action = ActionVerb::UNINSTALL_MANAGED_VERSION;
 
   //  Chain up to the utility event handler
@@ -3393,7 +3492,21 @@ void PluginPanel::SetEnabled(bool enabled) {
   if (m_is_safe_panel) return;
   PluginLoader::GetInstance()->SetEnabled(m_plugin.m_common_name, enabled);
   PluginLoader::GetInstance()->UpdatePlugIns();
-  if (enabled) NotifySetupOptionsPlugin(&m_plugin);
+  RefreshEnabled(enabled);
+}
+
+void PluginPanel::RefreshEnabled(bool enabled) {
+  const PlugInData* current = &m_plugin;
+  if (m_plugin.m_independent) {
+    for (const auto* item : *PluginLoader::GetInstance()->GetPlugInArray()) {
+      if (item->m_plugin_file == m_plugin.m_plugin_file) {
+        current = item;
+        enabled = item->m_enabled;
+        break;
+      }
+    }
+  }
+  if (enabled && !m_plugin.m_independent) NotifySetupOptionsPlugin(&m_plugin);
   if (!enabled && !m_bSelected) {
     SetWindowFontStyle(m_pName, wxFONTSTYLE_ITALIC);
     SetWindowFontStyle(m_pVersion, wxFONTSTYLE_ITALIC);
@@ -3421,7 +3534,7 @@ void PluginPanel::SetEnabled(bool enabled) {
 #endif
 
   if (m_bSelected) {
-    wxString description = m_plugin.m_long_description;
+    wxString description = current->m_long_description;
     if (description.IsEmpty())
       description = wxString(m_plugin.m_managed_metadata.description.c_str());
 
@@ -3433,7 +3546,7 @@ void PluginPanel::SetEnabled(bool enabled) {
       m_info_btn->Show();
     }
   } else {
-    wxString description = m_plugin.m_short_description;
+    wxString description = current->m_short_description;
     if (description.IsEmpty())
       description = wxString(m_plugin.m_managed_metadata.summary.c_str());
     PanelHardBreakWrapper wrapper(this, description,

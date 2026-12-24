@@ -254,6 +254,7 @@ set(OCPN_RELEASE "" CACHE STRING
 option(OCPN_USE_NEWSERIAL "Use new serial communication implementation" ON)
 option(OCPN_USE_CURL "Use Curl libraries" ON)
 option(OCPN_USE_SVG "Use SVG graphics via wxSVG or wxBitmapBundle" ON)
+option(OCPN_USE_INDEPENDENT_PLUGINS "Enable experimental independent native plugins" OFF)
 option(OCPN_USE_WEBVIEW "Use wxWidget's webview addon if available" ON)
 option(OCPN_USE_LZMA "Use LZMA for chart compression" ON)
 option(OCPN_CI_BUILD "Use CI build versioning rules" OFF)
@@ -2464,6 +2465,12 @@ if (MSVC AND OCPN_USE_GL)
   install(FILES ${CMAKE_SOURCE_DIR}/cache/buildwin/glew32.dll
           DESTINATION ${PREFIX_PKGDATA}
   )
+endif ()
+
+if (OCPN_USE_INDEPENDENT_PLUGINS)
+  target_sources(${PACKAGE_NAME} PRIVATE
+    independent/host/host.cpp independent/host/module.cpp)
+  target_include_directories(${PACKAGE_NAME} PRIVATE independent/host)
 endif ()
 
 if (NOT SKIP_PLUGINS)

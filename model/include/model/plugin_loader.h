@@ -77,6 +77,7 @@ public:
   wxString m_short_description;
   wxString m_long_description;
   int m_api_version;
+  bool m_independent = false;
   int m_version_major;
   int m_version_minor;
   PluginStatus m_status;
@@ -210,6 +211,16 @@ public:
    */
   bool LoadAllPlugIns(bool enabled_plugins, bool keep_orphans = false);
 
+#ifdef OCPN_USE_INDEPENDENT_PLUGINS
+  // The GUI supplies a host-owned proxy. Discovery never enters guest code.
+  using IndependentFactory =
+      std::function<opencpn_plugin*(void*, const wxString&)>;
+  static wxString IndependentDirectory();
+  void SetIndependentFactory(IndependentFactory factory) {
+    m_independent_factory = std::move(factory);
+  }
+#endif
+
   const wxBitmap* GetPluginDefaultIcon();
   void SetPluginDefaultIcon(const wxBitmap* bitmap);
 
@@ -296,6 +307,11 @@ private:
   bool LoadPluginCandidate(const wxString& file_name, bool load_enabled);
   std::unique_ptr<AbstractBlacklist> m_blacklist;
   ArrayOfPlugIns plugin_array;
+#ifdef OCPN_USE_INDEPENDENT_PLUGINS
+  IndependentFactory m_independent_factory;
+  void DiscoverIndependent();
+  bool ActivateIndependent(PlugInContainer* pic);
+#endif
   wxString m_last_error_string;
   wxString m_plugin_location;
 
